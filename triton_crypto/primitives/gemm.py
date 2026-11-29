@@ -75,17 +75,19 @@ def _gemm_int8_kernel(
     offs_n = pid_n * BN + tl.arange(0, BN)
     offs_k = tl.arange(0, BK)
 
-    a_ptrs = A + offs_m[:, None] * sa_m + offs_k[None, :] * sa_k
-    b_ptrs = B + offs_k[:, None] * sb_k + offs_n[None, :] * sb_n
+    a_ptrs = A + offs_m[:, None].to(tl.int64) * sa_m + offs_k[None, :].to(tl.int64) * sa_k
+    b_ptrs = B + offs_k[:, None].to(tl.int64) * sb_k + offs_n[None, :].to(tl.int64) * sb_n
+    step_a = tl.full((), BK, tl.int64) * sa_k
+    step_b = tl.full((), BK, tl.int64) * sb_k
     acc = tl.zeros((BM, BN), dtype=tl.int32)
     for k in range(0, tl.cdiv(K, BK)):
         a = tl.load(a_ptrs, mask=(offs_m[:, None] < M) & (offs_k[None, :] + k * BK < K), other=0)
         b = tl.load(b_ptrs, mask=(offs_k[:, None] + k * BK < K) & (offs_n[None, :] < N), other=0)
         acc = tl.dot(a, b, acc)
-        a_ptrs += BK * sa_k
-        b_ptrs += BK * sb_k
+        a_ptrs += step_a
+        b_ptrs += step_b
 
-    o_ptrs = OUT + offs_m[:, None] * so_m + offs_n[None, :] * so_n
+    o_ptrs = OUT + offs_m[:, None].to(tl.int64) * so_m + offs_n[None, :].to(tl.int64) * so_n
     tl.store(o_ptrs, acc, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
 
 
@@ -110,42 +112,45 @@ def _gemm_int8_batched_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
 ):
-    """Batched 3-D binary-plane GEMM: `[P, M, K] int8 @ [P, K, N] int8 -> [P, M, N] uint8` (mod 2).
-
-    TODO(int64-offset): Promote `pid_p`, `offs_m`, `offs_n`, and `sa_p`/`sb_p`/`so_p` pointer
-    arithmetic to `tl.int64` here and in `_gf16_kara9_*` / `_gf256_kara27_*` below. Currently
-    signed `int32` plane offsets overflow when `P * M * N >= 2^31` (observed on CUDA GB10 at
-    `[9, 6708, 40960] = 2.47e9` elements -> `CUDA_ERROR_ILLEGAL_ADDRESS`).
-    """
+    """Batched 3-D binary-plane GEMM: `[P, M, K] int8 @ [P, K, N] int8 -> [P, M, N] uint8` (mod 2)."""
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
-    pid_p = tl.program_id(2)
+    pid_p = tl.program_id(2).to(tl.int64)
     offs_m = pid_m * BM + tl.arange(0, BM)
     offs_n = pid_n * BN + tl.arange(0, BN)
     offs_k = tl.arange(0, BK)
 
-    a_ptrs = A + pid_p * sa_p + offs_m[:, None] * sa_m + offs_k[None, :] * sa_k
-    b_ptrs = B + pid_p * sb_p + offs_k[:, None] * sb_k + offs_n[None, :] * sb_n
+    a_ptrs = (
+        A + pid_p * sa_p + offs_m[:, None].to(tl.int64) * sa_m + offs_k[None, :].to(tl.int64) * sa_k
+    )
+    b_ptrs = (
+        B + pid_p * sb_p + offs_k[:, None].to(tl.int64) * sb_k + offs_n[None, :].to(tl.int64) * sb_n
+    )
+    step_a = tl.full((), BK, tl.int64) * sa_k
+    step_b = tl.full((), BK, tl.int64) * sb_k
     acc = tl.zeros((BM, BN), dtype=tl.int32)
     for k in range(0, tl.cdiv(K, BK)):
         a = tl.load(a_ptrs, mask=(offs_m[:, None] < M) & (offs_k[None, :] + k * BK < K), other=0)
         b = tl.load(b_ptrs, mask=(offs_k[:, None] + k * BK < K) & (offs_n[None, :] < N), other=0)
         acc = tl.dot(a, b, acc)
-        a_ptrs += BK * sa_k
-        b_ptrs += BK * sb_k
+        a_ptrs += step_a
+        b_ptrs += step_b
 
-    o_ptrs = OUT + pid_p * so_p + offs_m[:, None] * so_m + offs_n[None, :] * so_n
+    o_ptrs = (
+        OUT
+        + pid_p * so_p
+        + offs_m[:, None].to(tl.int64) * so_m
+        + offs_n[None, :].to(tl.int64) * so_n
+    )
     tl.store(o_ptrs, (acc & 1).to(tl.uint8), mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
 
 
-# TODO(int64-offset): Promote `idx` and `n_elems` to `tl.int64` in the four Karatsuba
-# expand/recombine kernels below so `k * n_elems + idx` does not overflow signed `int32`
-# when `P * n_elems >= 2^31` (9 planes for GF(16), 27 planes for GF(2^8)).
 @triton.jit
 def _gf16_kara9_planes_kernel(X, PLANES, n_elems, BLOCK: tl.constexpr):
     """Expand `[n_elems]` uint8 GF(16) values into 9 Karatsuba binary planes `[9, n_elems]` int8."""
-    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    m = idx < n_elems
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    n64 = tl.full((), 0, tl.int64) + n_elems
+    m = idx < n64
     v = tl.load(X + idx, mask=m, other=0).to(tl.int8)
     b0 = v & 1
     b1 = (v >> 1) & 1
@@ -153,31 +158,50 @@ def _gf16_kara9_planes_kernel(X, PLANES, n_elems, BLOCK: tl.constexpr):
     b3 = (v >> 3) & 1
     b02 = b0 ^ b2
     b13 = b1 ^ b3
-    tl.store(PLANES + 0 * n_elems + idx, b0, mask=m)
-    tl.store(PLANES + 1 * n_elems + idx, b1, mask=m)
-    tl.store(PLANES + 2 * n_elems + idx, b0 ^ b1, mask=m)
-    tl.store(PLANES + 3 * n_elems + idx, b2, mask=m)
-    tl.store(PLANES + 4 * n_elems + idx, b3, mask=m)
-    tl.store(PLANES + 5 * n_elems + idx, b2 ^ b3, mask=m)
-    tl.store(PLANES + 6 * n_elems + idx, b02, mask=m)
-    tl.store(PLANES + 7 * n_elems + idx, b13, mask=m)
-    tl.store(PLANES + 8 * n_elems + idx, b02 ^ b13, mask=m)
+    p = PLANES + idx
+    tl.store(p, b0, mask=m)
+    p += n64
+    tl.store(p, b1, mask=m)
+    p += n64
+    tl.store(p, b0 ^ b1, mask=m)
+    p += n64
+    tl.store(p, b2, mask=m)
+    p += n64
+    tl.store(p, b3, mask=m)
+    p += n64
+    tl.store(p, b2 ^ b3, mask=m)
+    p += n64
+    tl.store(p, b02, mask=m)
+    p += n64
+    tl.store(p, b13, mask=m)
+    p += n64
+    tl.store(p, b02 ^ b13, mask=m)
 
 
 @triton.jit
 def _gf16_kara9_recombine_kernel(PLANES, OUT, n_elems, BLOCK: tl.constexpr):
     """Recombine 9 Karatsuba mod-2 planes `[9, n_elems]` uint8 -> `[n_elems]` uint8 mod `x^4+x+1`."""
-    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    m = idx < n_elems
-    l0 = tl.load(PLANES + 0 * n_elems + idx, mask=m, other=0)
-    l2 = tl.load(PLANES + 1 * n_elems + idx, mask=m, other=0)
-    l1 = tl.load(PLANES + 2 * n_elems + idx, mask=m, other=0) ^ l0 ^ l2
-    h0 = tl.load(PLANES + 3 * n_elems + idx, mask=m, other=0)
-    h2 = tl.load(PLANES + 4 * n_elems + idx, mask=m, other=0)
-    h1 = tl.load(PLANES + 5 * n_elems + idx, mask=m, other=0) ^ h0 ^ h2
-    m0 = tl.load(PLANES + 6 * n_elems + idx, mask=m, other=0)
-    m2 = tl.load(PLANES + 7 * n_elems + idx, mask=m, other=0)
-    m1 = tl.load(PLANES + 8 * n_elems + idx, mask=m, other=0) ^ m0 ^ m2
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    n64 = tl.full((), 0, tl.int64) + n_elems
+    m = idx < n64
+    p = PLANES + idx
+    l0 = tl.load(p, mask=m, other=0)
+    p += n64
+    l2 = tl.load(p, mask=m, other=0)
+    p += n64
+    l1 = tl.load(p, mask=m, other=0) ^ l0 ^ l2
+    p += n64
+    h0 = tl.load(p, mask=m, other=0)
+    p += n64
+    h2 = tl.load(p, mask=m, other=0)
+    p += n64
+    h1 = tl.load(p, mask=m, other=0) ^ h0 ^ h2
+    p += n64
+    m0 = tl.load(p, mask=m, other=0)
+    p += n64
+    m2 = tl.load(p, mask=m, other=0)
+    p += n64
+    m1 = tl.load(p, mask=m, other=0) ^ m0 ^ m2
 
     c0 = l0
     c1 = l1
@@ -197,8 +221,9 @@ def _gf16_kara9_recombine_kernel(PLANES, OUT, n_elems, BLOCK: tl.constexpr):
 @triton.jit
 def _gf256_kara27_planes_kernel(X, PLANES, n_elems, BLOCK: tl.constexpr):
     """Expand `[n_elems]` uint8 GF(2^8) values into 27 Karatsuba binary planes `[27, n_elems]` int8."""
-    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    m = idx < n_elems
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    n64 = tl.full((), 0, tl.int64) + n_elems
+    m = idx < n64
     v = tl.load(X + idx, mask=m, other=0).to(tl.int8)
     b0 = v & 1
     b1 = (v >> 1) & 1
@@ -210,54 +235,90 @@ def _gf256_kara27_planes_kernel(X, PLANES, n_elems, BLOCK: tl.constexpr):
     b7 = (v >> 7) & 1
 
     # Low nibble (0..3) -> planes 0..8
-    tl.store(PLANES + 0 * n_elems + idx, b0, mask=m)
-    tl.store(PLANES + 1 * n_elems + idx, b1, mask=m)
-    tl.store(PLANES + 2 * n_elems + idx, b0 ^ b1, mask=m)
-    tl.store(PLANES + 3 * n_elems + idx, b2, mask=m)
-    tl.store(PLANES + 4 * n_elems + idx, b3, mask=m)
-    tl.store(PLANES + 5 * n_elems + idx, b2 ^ b3, mask=m)
-    tl.store(PLANES + 6 * n_elems + idx, b0 ^ b2, mask=m)
-    tl.store(PLANES + 7 * n_elems + idx, b1 ^ b3, mask=m)
-    tl.store(PLANES + 8 * n_elems + idx, b0 ^ b1 ^ b2 ^ b3, mask=m)
+    p = PLANES + idx
+    tl.store(p, b0, mask=m)
+    p += n64
+    tl.store(p, b1, mask=m)
+    p += n64
+    tl.store(p, b0 ^ b1, mask=m)
+    p += n64
+    tl.store(p, b2, mask=m)
+    p += n64
+    tl.store(p, b3, mask=m)
+    p += n64
+    tl.store(p, b2 ^ b3, mask=m)
+    p += n64
+    tl.store(p, b0 ^ b2, mask=m)
+    p += n64
+    tl.store(p, b1 ^ b3, mask=m)
+    p += n64
+    tl.store(p, b0 ^ b1 ^ b2 ^ b3, mask=m)
 
     # High nibble (4..7) -> planes 9..17
-    tl.store(PLANES + 9 * n_elems + idx, b4, mask=m)
-    tl.store(PLANES + 10 * n_elems + idx, b5, mask=m)
-    tl.store(PLANES + 11 * n_elems + idx, b4 ^ b5, mask=m)
-    tl.store(PLANES + 12 * n_elems + idx, b6, mask=m)
-    tl.store(PLANES + 13 * n_elems + idx, b7, mask=m)
-    tl.store(PLANES + 14 * n_elems + idx, b6 ^ b7, mask=m)
-    tl.store(PLANES + 15 * n_elems + idx, b4 ^ b6, mask=m)
-    tl.store(PLANES + 16 * n_elems + idx, b5 ^ b7, mask=m)
-    tl.store(PLANES + 17 * n_elems + idx, b4 ^ b5 ^ b6 ^ b7, mask=m)
+    p += n64
+    tl.store(p, b4, mask=m)
+    p += n64
+    tl.store(p, b5, mask=m)
+    p += n64
+    tl.store(p, b4 ^ b5, mask=m)
+    p += n64
+    tl.store(p, b6, mask=m)
+    p += n64
+    tl.store(p, b7, mask=m)
+    p += n64
+    tl.store(p, b6 ^ b7, mask=m)
+    p += n64
+    tl.store(p, b4 ^ b6, mask=m)
+    p += n64
+    tl.store(p, b5 ^ b7, mask=m)
+    p += n64
+    tl.store(p, b4 ^ b5 ^ b6 ^ b7, mask=m)
 
     # Mid nibble (low ^ high) -> planes 18..26
     m0 = b0 ^ b4
     m1 = b1 ^ b5
     m2 = b2 ^ b6
     m3 = b3 ^ b7
-    tl.store(PLANES + 18 * n_elems + idx, m0, mask=m)
-    tl.store(PLANES + 19 * n_elems + idx, m1, mask=m)
-    tl.store(PLANES + 20 * n_elems + idx, m0 ^ m1, mask=m)
-    tl.store(PLANES + 21 * n_elems + idx, m2, mask=m)
-    tl.store(PLANES + 22 * n_elems + idx, m3, mask=m)
-    tl.store(PLANES + 23 * n_elems + idx, m2 ^ m3, mask=m)
-    tl.store(PLANES + 24 * n_elems + idx, m0 ^ m2, mask=m)
-    tl.store(PLANES + 25 * n_elems + idx, m1 ^ m3, mask=m)
-    tl.store(PLANES + 26 * n_elems + idx, m0 ^ m1 ^ m2 ^ m3, mask=m)
+    p += n64
+    tl.store(p, m0, mask=m)
+    p += n64
+    tl.store(p, m1, mask=m)
+    p += n64
+    tl.store(p, m0 ^ m1, mask=m)
+    p += n64
+    tl.store(p, m2, mask=m)
+    p += n64
+    tl.store(p, m3, mask=m)
+    p += n64
+    tl.store(p, m2 ^ m3, mask=m)
+    p += n64
+    tl.store(p, m0 ^ m2, mask=m)
+    p += n64
+    tl.store(p, m1 ^ m3, mask=m)
+    p += n64
+    tl.store(p, m0 ^ m1 ^ m2 ^ m3, mask=m)
 
 
 @triton.jit
-def _kara4_from9(PLANES, base, idx, n_elems, m):
-    l0 = tl.load(PLANES + (base + 0) * n_elems + idx, mask=m, other=0)
-    l2 = tl.load(PLANES + (base + 1) * n_elems + idx, mask=m, other=0)
-    l1 = tl.load(PLANES + (base + 2) * n_elems + idx, mask=m, other=0) ^ l0 ^ l2
-    h0 = tl.load(PLANES + (base + 3) * n_elems + idx, mask=m, other=0)
-    h2 = tl.load(PLANES + (base + 4) * n_elems + idx, mask=m, other=0)
-    h1 = tl.load(PLANES + (base + 5) * n_elems + idx, mask=m, other=0) ^ h0 ^ h2
-    m0 = tl.load(PLANES + (base + 6) * n_elems + idx, mask=m, other=0)
-    m2 = tl.load(PLANES + (base + 7) * n_elems + idx, mask=m, other=0)
-    m1 = tl.load(PLANES + (base + 8) * n_elems + idx, mask=m, other=0) ^ m0 ^ m2
+def _kara4_from9(PLANES, base, idx, n64, m):
+    p = PLANES + base * n64 + idx
+    l0 = tl.load(p, mask=m, other=0)
+    p += n64
+    l2 = tl.load(p, mask=m, other=0)
+    p += n64
+    l1 = tl.load(p, mask=m, other=0) ^ l0 ^ l2
+    p += n64
+    h0 = tl.load(p, mask=m, other=0)
+    p += n64
+    h2 = tl.load(p, mask=m, other=0)
+    p += n64
+    h1 = tl.load(p, mask=m, other=0) ^ h0 ^ h2
+    p += n64
+    m0 = tl.load(p, mask=m, other=0)
+    p += n64
+    m2 = tl.load(p, mask=m, other=0)
+    p += n64
+    m1 = tl.load(p, mask=m, other=0) ^ m0 ^ m2
     return (
         l0,
         l1,
@@ -272,11 +333,12 @@ def _kara4_from9(PLANES, base, idx, n_elems, m):
 @triton.jit
 def _gf256_kara27_recombine_kernel(PLANES, OUT, n_elems, BLOCK: tl.constexpr):
     """Recombine 27 Karatsuba mod-2 planes `[27, n_elems]` uint8 -> `[n_elems]` int32 mod `0x11B`."""
-    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    m = idx < n_elems
-    L0, L1, L2, L3, L4, L5, L6 = _kara4_from9(PLANES, 0, idx, n_elems, m)
-    H0, H1, H2, H3, H4, H5, H6 = _kara4_from9(PLANES, 9, idx, n_elems, m)
-    M0, M1, M2, M3, M4, M5, M6 = _kara4_from9(PLANES, 18, idx, n_elems, m)
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    n64 = tl.full((), 0, tl.int64) + n_elems
+    m = idx < n64
+    L0, L1, L2, L3, L4, L5, L6 = _kara4_from9(PLANES, 0, idx, n64, m)
+    H0, H1, H2, H3, H4, H5, H6 = _kara4_from9(PLANES, 9, idx, n64, m)
+    M0, M1, M2, M3, M4, M5, M6 = _kara4_from9(PLANES, 18, idx, n64, m)
 
     d0 = L0
     d1 = L1

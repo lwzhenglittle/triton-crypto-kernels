@@ -205,3 +205,122 @@ def test_gf16_matmul_karatsuba9_matches_reference():
 
     got = gf16_matmul_torch(a, b).cpu().numpy()
     assert np.array_equal(got, want)
+
+
+def test_batched_gemm_int64_plane_offset_above_2gb():
+    """Regression: `_gemm_int8_batched_kernel` must not wrap signed int32 offsets at >= 2^31.
+
+    Uses `stride_p = 2^28` (which fits in signed int32, matching the real bug where Triton passes
+    plane strides as `i32`) so plane 8 sits at byte offset `8 * 2^28 = 2^31`.
+    """
+    import torch
+
+    from triton_crypto.devices import resolve_device, sync
+    from triton_crypto.primitives.gemm import _gemm_int8_batched_kernel
+
+    dev = resolve_device()
+    stride_p = 1 << 28
+    try:
+        buf_a = torch.zeros(8 * stride_p + 512, dtype=torch.int8, device=dev)
+        buf_b = torch.zeros(8 * stride_p + 512, dtype=torch.int8, device=dev)
+        buf_o = torch.zeros(8 * stride_p + 256, dtype=torch.uint8, device=dev)
+    except RuntimeError as exc:
+        pytest.skip(f"insufficient device memory for >2 GiB offset test: {exc}")
+
+    a_view = buf_a.as_strided((9, 16, 32), (stride_p, 32, 1))
+    b_view = buf_b.as_strided((9, 32, 16), (stride_p, 16, 1))
+    o_view = buf_o.as_strided((9, 16, 16), (stride_p, 16, 1))
+
+    rng = np.random.default_rng(23)
+    a8 = torch.from_numpy(rng.integers(0, 2, (16, 32), dtype=np.int8)).to(dev)
+    b8 = torch.from_numpy(rng.integers(0, 2, (32, 16), dtype=np.int8)).to(dev)
+    a_view[8].copy_(a8)
+    b_view[8].copy_(b8)
+
+    _gemm_int8_batched_kernel[(1, 1, 9)](
+        a_view,
+        b_view,
+        o_view,
+        16,
+        16,
+        32,
+        a_view.stride(0),
+        a_view.stride(1),
+        a_view.stride(2),
+        b_view.stride(0),
+        b_view.stride(1),
+        b_view.stride(2),
+        o_view.stride(0),
+        o_view.stride(1),
+        o_view.stride(2),
+        BM=16,
+        BN=16,
+        BK=32,
+    )
+    sync(dev)
+    want8 = ((a8.cpu().to(torch.int32) @ b8.cpu().to(torch.int32)) & 1).to(torch.uint8)
+    assert torch.equal(o_view[8].cpu(), want8)
+
+
+def test_karatsuba_expand_recombine_int64_offset_above_2gb():
+    """Regression: GF(16) (9-plane) and GF(2^8) (27-plane) expand/recombine handle P*n >= 2^31.
+
+    Since `b * b == b` on binary planes, feeding `expand(x)` directly into `recombine` computes
+    exact squaring `x^2` in the field, exercising both expand writes and recombine reads past 2^31.
+    """
+    import torch
+    import triton
+
+    from triton_crypto.devices import resolve_device, sync
+    from triton_crypto.primitives.gemm import (
+        _gf16_kara9_planes_kernel,
+        _gf16_kara9_recombine_kernel,
+        _gf256_kara27_planes_kernel,
+        _gf256_kara27_recombine_kernel,
+    )
+
+    dev = resolve_device()
+
+    # GF(16): 8 * n_elems > 2^31
+    n16 = (1 << 28) + 64
+    try:
+        x16 = torch.randint(0, 16, (n16,), dtype=torch.uint8, device=dev)
+        p9 = torch.empty((9, n16), dtype=torch.int8, device=dev)
+        out16 = torch.empty((n16,), dtype=torch.uint8, device=dev)
+    except RuntimeError as exc:
+        pytest.skip(f"insufficient device memory for >2 GiB Karatsuba test: {exc}")
+
+    _gf16_kara9_planes_kernel[(triton.cdiv(n16, 1024),)](x16, p9, n16, BLOCK=1024)
+    _gf16_kara9_recombine_kernel[(triton.cdiv(n16, 1024),)](
+        p9.view(torch.uint8), out16, n16, BLOCK=1024
+    )
+    sync(dev)
+
+    def g16_sq(v: int) -> int:
+        p = ((v & 1) * v) ^ ((v & 2) * v) ^ ((v & 4) * v) ^ ((v & 8) * v)
+        t = p & 0xF0
+        return (p ^ (t >> 4) ^ (t >> 3)) & 0xF
+
+    tail16 = x16[-64:].cpu().numpy()
+    want16 = np.array([g16_sq(int(v)) for v in tail16], dtype=np.uint8)
+    assert np.array_equal(out16[-64:].cpu().numpy(), want16)
+    del x16, p9, out16
+
+    # GF(2^8): 26 * n_elems > 2^31
+    n256 = (1 << 31) // 26 + 64
+    try:
+        x256 = torch.randint(0, 256, (n256,), dtype=torch.uint8, device=dev)
+        p27 = torch.empty((27, n256), dtype=torch.int8, device=dev)
+        out256 = torch.empty((n256,), dtype=torch.int32, device=dev)
+    except RuntimeError as exc:
+        pytest.skip(f"insufficient device memory for >2 GiB GF(2^8) Karatsuba test: {exc}")
+
+    _gf256_kara27_planes_kernel[(triton.cdiv(n256, 1024),)](x256, p27, n256, BLOCK=1024)
+    _gf256_kara27_recombine_kernel[(triton.cdiv(n256, 1024),)](
+        p27.view(torch.uint8), out256, n256, BLOCK=1024
+    )
+    sync(dev)
+
+    tail256 = x256[-64:].cpu().numpy()
+    want256 = np.array([_gmul(int(v), int(v)) for v in tail256], dtype=np.int32)
+    assert np.array_equal(out256[-64:].cpu().numpy(), want256)

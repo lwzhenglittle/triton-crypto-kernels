@@ -346,7 +346,7 @@ Returns an `int32` tensor on the device. For full `GF(2^8)` (`planes=None` or `8
 
 A product in `GF(16)` mod `x^4 + x + 1` via 2-level **9-plane Karatsuba** (`_gf16_kara9_planes_kernel` → `_gemm_int8_batched_kernel` → `_gf16_kara9_recombine_kernel`), returning `[M, N] uint8` (`486.9 GMAC/s` on Arc B390, **`3765.1 GMAC/s` / 3.77 TMAC/s** on NVIDIA GB10 at `1024³`). `gf16_expand_planes_torch` and `gf16_matmul_from_planes_torch` expose pre-expanded `[9, M, K]` planes for repeated products with a fixed matrix.
 
-> **Known limitation (`TODO(int64-offset)` in `primitives/gemm.py`):** `_gemm_int8_batched_kernel` and the Karatsuba expand/recombine kernels compute plane pointer offsets in `int32`, so inputs/outputs with `P * M * N >= 2^31` overflow signed 32-bit offsets.
+`_gemm_int8_kernel`, `_gemm_int8_batched_kernel`, and the Karatsuba expand/recombine kernels compute plane and tile base pointers in `int64` (keeping inner-loop masks in `int32`), so large plane tensors with `P * M * N >= 2^31` do not overflow signed 32-bit offsets.
 
 ---
 

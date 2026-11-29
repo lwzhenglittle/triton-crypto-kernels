@@ -8,7 +8,7 @@
 
 | backend | ML-KEM (FIPS 203) | ML-DSA verify + sign (FIPS 204) | SLH-DSA verify (FIPS 205) | LMS/HSS verify (SP 800-208) | Falcon verify (FIPS 206 draft) | notes |
 |---|---|---|---|---|---|---|
-| Intel XPU (`triton-xpu`) | ✅ **measured** | ✅ **measured** | ✅ **measured** (all 12) | ✅ **measured** (both SHA-256 families, ACVP) | ✅ **measured** (Falcon-512 & 1024, unpadded + padded) | Arc B390 / Xe3-LPG / torch 2.15 / triton-xpu 3.9, **1451 tests** (includes SM3, Ascon, Ed25519/X25519, MAYO, and UOV suites; warm cache skips 1 compile-cache test) |
+| Intel XPU (`triton-xpu`) | ✅ **measured** | ✅ **measured** | ✅ **measured** (all 12) | ✅ **measured** (both SHA-256 families, ACVP) | ✅ **measured** (Falcon-512 & 1024, unpadded + padded) | Arc B390 / Xe3-LPG / torch 2.15 / triton-xpu 3.9, **1453 tests** (includes SM3, Ascon, Ed25519/X25519, MAYO, and UOV suites; warm cache skips 1 compile-cache test) |
 | NVIDIA CUDA (`sm_75+`) | ✅ **measured** | ✅ **measured** | ✅ **measured** (all 12) | ✅ **measured** (both SHA-256 families, ACVP) | ✅ **measured** (Falcon-512 & 1024, unpadded + padded) | DGX Spark GB10 / `sm_121` / torch 2.14+cu130 / triton 3.8, **1222 passed + 10 skipped** (9 optional full-SLH-DSA liboqs + 1 compile-cache), 0 failed; representative 16-workload suite also passes on A100 (`sm_80`), RTX 4090 (`sm_89`), and H100 (`sm_90`) on torch 2.15 + triton 3.9 |
 | AMD ROCm | ⚠️ **untested** | ⚠️ **untested** | ⚠️ **untested** | ⚠️ **untested** | ⚠️ **untested** | code-level reasoning only |
 | Apple MPS | ❌ | ❌ | ❌ | ❌ | ❌ | no Triton backend |

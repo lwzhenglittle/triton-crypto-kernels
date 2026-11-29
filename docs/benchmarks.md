@@ -440,7 +440,7 @@ The CPU rival at `1024³` is `torch.mm` on `fp32` inputs cast from `int8` (`1024
 
 Isolating Karatsuba from 3-D batching on GB10 confirms pure algorithmic speedups of **2.71×** (`GF(2^8)`) and **2.43×** (`GF(16)`), slightly exceeding the theoretical `64/27 = 2.37×` and `16/9 = 1.78×` MAC reductions because expanded binary-plane memory traffic drops proportionally too.
 
-> **Known limitation (TODO):** `_gemm_int8_batched_kernel` and the Karatsuba plane-expand/recombine kernels currently compute plane pointer offsets in signed `int32`; outputs with `P * M * N >= 2^31` (observed on GB10 at `[9, 6708, 40960]`) wrap negative and trigger an illegal memory access. Tracked as a `TODO(int64-offset)` in `triton_crypto/primitives/gemm.py`.
+> **Note on large plane tensors:** `_gemm_int8_batched_kernel` and the Karatsuba plane-expand/recombine kernels compute plane/tile pointer offsets in `int64` (while keeping inner-loop masks in `int32`) so tensors with `P * M * N >= 2^31` (such as `[9, 6708, 40960]`) do not overflow signed 32-bit offsets. For very large batches in schemes like MAYO/UOV, chunking along `B` is still advisable to keep expanded-plane memory footprint bounded.
 
 ---
 
