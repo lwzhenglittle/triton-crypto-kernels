@@ -36,13 +36,16 @@ A three-round alternating re-check in separate processes (they cannot share a pr
 Note that `bench768` in the cuPQC build tree is the **SDK default BlockDim=128** build; BD=32 was
 compiled separately. Hence two honest ratios: **1.86× out of the box**, **1.60–1.61× tuned**.
 
-### 0.2 Decomposing the 1.61×: 86% kernel, 14% pre-expansion
+### 0.2 Decomposing the 1.61×: 86% kernel, 14% pre-expansion (same-key regime)
 
-cuPQC's API is stateless, so **every ciphertext** re-runs k² SampleNTT calls (SHAKE-128, 840 B
-each) to obtain `Â`; we expand `Â` into a resident Toeplitz matrix once. `mlkem/kernels/rebuild.py`
-closes the gap by rebuilding `W_dec`/`W_enc` from `dk` on the GPU: 0.158 ms, **19.3 ns/op at
-B=8192**, taking us from 125 to 144 ns/op — **still 1.39× cuPQC**. So ~86% of the advantage is the
-kernel and 14% is not re-expanding `Â`.
+cuPQC's API is stateless and supports **distinct keys per item**, so every ciphertext re-runs k²
+SampleNTT calls (SHAKE-128, 840 B each) to obtain `Â`; our fast path targets the **same-key
+batch** regime (one long-lived key with many ciphertexts) and expands `Â` into a resident Toeplitz
+matrix once. `mlkem/kernels/rebuild.py` measures the single-key rebuild cost on the GPU: 0.158 ms,
+**19.3 ns/op amortized at B=8192**, taking us from 125 to 144 ns/op — **still 1.39× cuPQC** in the
+same-key regime (~86% of the advantage is the kernel and 14% is not re-expanding `Â`). This
+amortization does **not** apply to distinct-key batches (e.g. TLS 1.3 ephemeral server-side
+encapsulation to a fresh client `ek` per handshake); see §5.3.
 
 ### 0.3 encaps: 2.27× faster, and uncontroversial
 
@@ -312,11 +315,14 @@ Intel. Batch convergence saturates after 2.6e5.
   product must be reduced into `[0,q)` elementwise. Folding the multiplication into fixed 256×256
   blocked Toeplitz matrices gives a pure dense GEMM whose utilisation is quantifiable: **24% /
   28%** of the same-shape pure-`tl.dot` peak on Intel and GB10.
-- **fp16 exactness is provable, not tuned.** Any accumulation order is element-wise exact
-  independent of the GPU's reduction tree and of the backend, and `test_dot_exact.py` checks the
-  boundary values on both machines rather than trusting the argument. Outside flash-attention
-  almost all fp16 GEMM work tolerates error; cryptography cannot lose a bit, which is why many
-  GPU Kyber implementations switch to int16/int32. This route is free.
+- **fp16 exactness is provable, guarded, and self-checked.** For any legitimate KeyGen key
+  (`|s| ≤ η1`), every partial sum stays below `2^22 < 2^24`, so accumulation is element-wise exact
+  independent of reduction order. `Decapsulator.__init__` runs a one-time per-device extreme-value
+  probe (`verify_fp16_exactness`) and checks `|W_dec| ≤ η1`; any syntactically valid non-KeyGen
+  `dk` with larger `|s|` automatically routes `DEC` through a pure-integer 2-limb `int8` GEMM
+  fallback rather than silently rounding. Outside flash-attention almost all fp16 GEMM work
+  tolerates error; cryptography cannot lose a bit, which is why many GPU Kyber implementations
+  switch to int16/int32. This route is free for KeyGen keys and exact for all canonical keys.
 - **The only implementation measured on two vendors.** Same code, no inline assembly and no
   vendor intrinsics: **the full ML-KEM suite green** on Intel Arc B390 / triton-xpu 3.9 and on
   NVIDIA GB10 / triton 3.8, without changing one kernel line.

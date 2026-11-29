@@ -21,7 +21,7 @@ from ...devices import resolve_device
 from .. import keyprep
 from ..kernels import elementwise as ew
 from ..kernels.gemm_modq import gemm_modq
-from ..params import PARAMS
+from ..params import PARAMS, Q
 from .sampling_cpu import G, J, cbd, prf
 
 
@@ -39,6 +39,8 @@ class ReferenceDecapsulator:
         k = p.k
         self.h_ek = dk[768 * k + 32 : 768 * k + 64]
         self.z = dk[768 * k + 64 : 768 * k + 96]
+        self._w_dec_max = int(np.abs(keyprep.center(self.kp.s_coef)).max())
+        self._dec_fp16_exact = self._w_dec_max <= p.eta1
         self.W_dec = (
             torch.from_numpy(np.ascontiguousarray(self.kp.W_dec)).to(torch.float16).to(device)
         )
@@ -136,7 +138,10 @@ class ReferenceDecapsulator:
 
         # 2. w = v − W_dec @ u
         u_c = keyprep.center(u)
-        w = gemm_modq(self.W_dec, self._to_f16(u_c), self._to_i16(v), mode="dec").cpu().numpy()
+        if self._dec_fp16_exact:
+            w = gemm_modq(self.W_dec, self._to_f16(u_c), self._to_i16(v), mode="dec").cpu().numpy()
+        else:
+            w = ((v.astype(np.int64) - (self.kp.W_dec @ u_c.astype(np.int64))) % Q).astype(np.int16)
 
         # 3. m'
         m_bits = ew.compress_np(w, 1)  # [256,B] ∈ {0,1}

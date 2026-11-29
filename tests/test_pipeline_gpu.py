@@ -218,3 +218,76 @@ def test_empty_and_non_contiguous_ciphertexts(ps):
 
     with pytest.raises(ValueError, match="ciphertext"):  # ct size per set
         dec.decaps([b"\x00" * (dec.p.ct_size - 1), b"\x00" * (dec.p.ct_size + 1)])
+
+
+def test_fp16_exactness_probe_passes_on_device():
+    """The one-time FP16->FP32 boundary self-check passes when forced on this device."""
+    from triton_crypto.mlkem.kernels.gemm_modq import verify_fp16_exactness
+
+    verify_fp16_exactness(DEV, force=True)
+
+
+@pytest.mark.parametrize("ps", PARAM_SETS)
+def test_decaps_large_w_dec_fallback_is_exact(ps):
+    """A canonical non-KeyGen dk with |s_coef| > eta1 must not silently round in FP32.
+
+    FIPS 203 §7.3 only checks 0 <= s_hat < q and H(ek) == h_ek; it does not enforce
+    |INTT(s_hat)| <= eta1. An adversarial or synthetic dk with |s_coef| = 1664 drives
+    |W_dec @ U| past 2^24 (~1.4e9..2.8e9), where FP32 accumulation rounds. `Decapsulator`
+    must detect |W_dec| > eta1 in __init__ and route DEC through the exact 2-limb int8
+    path, matching the pure-integer FIPS 203 reference byte-for-byte.
+    """
+    from triton_crypto.mlkem.ntt_ref import byte_encode, compress, ntt
+    from triton_crypto.mlkem.params import PARAMS, Q
+
+    p = PARAMS[ps]
+    ek, dk = refimpl.ref_keygen(ps)
+
+    # Normal KeyGen key stays on the fast FP16 Tensor Core path with zero extra VRAM.
+    dec_normal = Decapsulator(ps, dk, device=DEV)
+    assert dec_normal._dec_fp16_exact is True
+    assert dec_normal._W_dec_hi is None
+
+    # Craft a syntactically valid FIPS 203 dk whose INTT(s_hat) has |s_coef| = 1664.
+    s_big = np.full((p.k, 256), 1664, dtype=np.int64)
+    s_big[:, 1::2] = Q - 1663  # centered -1663
+    dk_pke = b"".join(byte_encode(ntt(s_big[j]), 12) for j in range(p.k))
+    crafted_dk = dk_pke + dk[384 * p.k :]
+    assert refimpl.decaps_key_check(ps, crafted_dk)
+
+    dec = Decapsulator(ps, crafted_dk, device=DEV)
+    assert dec._w_dec_max == 1664
+    assert dec._dec_fp16_exact is False
+    assert dec._W_dec_hi is not None and dec._W_dec_lo is not None
+
+    # Confirm the exact 2-limb path beats FP32 rounding on an extreme U input where
+    # |W_dec @ U| exceeds 2^24 and naive FP32 loses low bits.
+    rng = np.random.default_rng(2026)
+    u_ext = np.where(rng.integers(0, 2, (256 * p.k, 4)) == 0, 1664, -1663).astype(np.int64)
+    # Force column 0 to all-same-sign against W_dec row 0 so |sum| ~ 256k * 1664^2 >> 2^24.
+    u_ext[:, 0] = np.where(dec.kp.W_dec[0] >= 0, 1664, -1664)
+    v_ext = rng.integers(0, Q, (256, 4), dtype=np.int64)
+
+    exact_acc = dec.kp.W_dec.astype(np.int64) @ u_ext
+    assert int(np.abs(exact_acc[:, 0]).max()) > (1 << 24)
+    exact_w = (v_ext - exact_acc) % Q
+    exact_bits = np.stack([compress(exact_w[:, b], 1) for b in range(4)], axis=0)
+    want_m = np.packbits(exact_bits.astype(np.uint8), axis=1, bitorder="little")
+
+    got_m = (
+        dec._dec_exact_limb_m_bytes(
+            torch.from_numpy(u_ext).to(torch.float16).to(DEV),
+            torch.from_numpy(v_ext).to(torch.int16).to(DEV),
+        )
+        .cpu()
+        .numpy()
+    )
+    assert np.array_equal(got_m, want_m)
+
+    # Full end-to-end decapsulation must match the pure-integer FIPS 203 reference.
+    _, c_real = refimpl.ref_encaps(ps, ek)
+    c_extreme = bytes([0xFF] * p.ct_size)
+    cts = [c_real, c_extreme]
+    got_keys = dec.decaps(cts)
+    for i, ct in enumerate(cts):
+        assert got_keys[i].tobytes() == refimpl.ref_decaps(ps, crafted_dk, ct)

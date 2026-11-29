@@ -41,10 +41,12 @@ import triton.language as tl
 from .._inputs import as_batch_bytes
 from ..devices import resolve_device
 from ..devices import sync as _sync
+from ..primitives.gemm import gemm_int8_torch
 from ..primitives.sponge import DOMAIN_SHA3, DOMAIN_SHAKE, SHA3_256, SHA3_512, SHAKE256
 from . import keyprep, ops
 from .kernels import glue
 from .kernels.fused_gemm import fused_dec_gemm, fused_enc_gemm
+from .kernels.gemm_modq import verify_fp16_exactness
 from .kernels.padcat import padcat2, padcat_sfx
 from .params import PARAMS, Q
 
@@ -447,6 +449,7 @@ class Decapsulator:
         p = PARAMS[ps]
         device = resolve_device(device)
         self.ps, self.p, self.device = ps, p, device
+        verify_fp16_exactness(device)
         self.kp = keyprep.parse_key(ps, dk, verify_hash=validate, validate=validate)
         k = p.k
         self.h_ek = torch.frombuffer(
@@ -455,13 +458,46 @@ class Decapsulator:
         self.z = torch.frombuffer(bytearray(dk[768 * k + 64 : 768 * k + 96]), dtype=torch.uint8).to(
             device
         )
+        # Exactness guard for DEC (`W_dec @ U`): any legitimate KeyGen key has |s_coef| <= eta1
+        # (2 or 3), guaranteeing |sum| <= 3.41e6 < 2^24 in FP32 accumulation. A syntactically
+        # valid FIPS 203 `dk` with arbitrary s_hat < q can still have |s_coef| up to 1664, which
+        # would push |sum| up to 2.84e9 >> 2^24 and silently round in FP32. When |W_dec| > eta1,
+        # DEC automatically switches to a pure-integer 2-limb int8 GEMM path (zero FP rounding).
+        self._w_dec_max = int(np.abs(keyprep.center(self.kp.s_coef)).max())
+        self._dec_fp16_exact = self._w_dec_max <= p.eta1
         self.W_dec = (
             torch.from_numpy(np.ascontiguousarray(self.kp.W_dec)).to(torch.float16).to(device)
         )
+        if self._dec_fp16_exact:
+            self._W_dec_hi = None
+            self._W_dec_lo = None
+        else:
+            w_hi, w_lo = keyprep.split_limb(self.kp.W_dec)
+            self._W_dec_hi = torch.from_numpy(np.ascontiguousarray(w_hi)).to(device)
+            self._W_dec_lo = torch.from_numpy(np.ascontiguousarray(w_lo)).to(device)
         self.W_enc = (
             torch.from_numpy(np.ascontiguousarray(self.kp.W_enc)).to(torch.float16).to(device)
         )
         self._staging: dict[tuple[int, int], tuple] = {}
+
+    def _dec_exact_limb_m_bytes(self, U: torch.Tensor, V: torch.Tensor) -> torch.Tensor:
+        """Pure-integer 2-limb DEC fallback for non-KeyGen keys with |W_dec| > eta1.
+
+        Splits both W_dec = 64*w_hi + w_lo and U = 64*u_hi + u_lo into int8 limbs in [-32, 31].
+        Each int8 x int8 -> int32 product is bounded by 1024 * 32 * 32 = 1,048,576 << 2^31, and
+        the recombined int64 sum is bounded by 2.84e9 << 2^63, so the result is exact for every
+        canonical dk (0 <= s_hat < q) with zero floating-point rounding.
+        """
+        u_i32 = U.to(torch.int32)
+        u_hi = torch.div(u_i32 + 32, 64, rounding_mode="floor").to(torch.int8)
+        u_lo = (u_i32 - 64 * u_hi.to(torch.int32)).to(torch.int8)
+        hh = gemm_int8_torch(self._W_dec_hi, u_hi, device=self.device).to(torch.int64)
+        hl = gemm_int8_torch(self._W_dec_hi, u_lo, device=self.device).to(torch.int64)
+        lh = gemm_int8_torch(self._W_dec_lo, u_hi, device=self.device).to(torch.int64)
+        ll = gemm_int8_torch(self._W_dec_lo, u_lo, device=self.device).to(torch.int64)
+        acc64 = 4096 * hh + 64 * (hl + lh) + ll
+        w = torch.remainder(V.to(torch.int64) - acc64, Q).to(torch.int32)
+        return pack_bits_gpu(compress_gpu(w, 1), 1)
 
     # ---- hash batching ----
     def _G(self, m_bytes: torch.Tensor, B: int) -> torch.Tensor:
@@ -619,15 +655,19 @@ class Decapsulator:
         # 2. w = v − W_dec @ u, then mod q → compress(1 bit) → pack into m_bytes.
         #    The GEMM and the whole epilogue are fused into one kernel (acc never
         #    hits VRAM, saving the 4.2 MB write + read-back). Measured 1.36x
-        #    faster than "mm + compress_pack".
-        m_bytes = fused_dec_gemm(self.W_dec, U, V, B)
-        if m_bytes is None:  # shape/backend does not meet the constraints
-            acc = _gemm_fp32(self.W_dec, U)
-            if glue.can_compress_pack(V, acc, B):
-                m_bytes = ops.compress_pack(acc, V, B)  # [B,32] uint8
-            else:
-                w = (V.to(torch.int32) - acc.to(torch.int32)) % Q
-                m_bytes = pack_bits_gpu(compress_gpu(w, 1), 1)  # [B,32] uint8
+        #    faster than "mm + compress_pack". Non-KeyGen keys with |W_dec| > eta1
+        #    route through the exact 2-limb int8 fallback instead of FP16->FP32.
+        if self._dec_fp16_exact:
+            m_bytes = fused_dec_gemm(self.W_dec, U, V, B)
+            if m_bytes is None:  # shape/backend does not meet the constraints
+                acc = _gemm_fp32(self.W_dec, U)
+                if glue.can_compress_pack(V, acc, B):
+                    m_bytes = ops.compress_pack(acc, V, B)  # [B,32] uint8
+                else:
+                    w = (V.to(torch.int32) - acc.to(torch.int32)) % Q
+                    m_bytes = pack_bits_gpu(compress_gpu(w, 1), 1)  # [B,32] uint8
+        else:
+            m_bytes = self._dec_exact_limb_m_bytes(U, V)
 
         # 3. G / J
         gr = self._G(m_bytes, B)

@@ -36,6 +36,7 @@ from ..devices import resolve_device
 from ..primitives.sponge import DOMAIN_SHA3, DOMAIN_SHAKE, SHA3_256
 from . import keyprep, ops
 from .kernels.encaps import fused_encaps, pack_ciphertext
+from .kernels.gemm_modq import verify_fp16_exactness
 from .params import PARAMS
 from .pipeline import RATE_SHA3_512, RATE_SHAKE, _pad2_gpu, _pad_prf_gpu, sponge_gpu
 
@@ -58,6 +59,7 @@ class Encapsulator:
         p = PARAMS[ps]
         self.ps, self.p = ps, p
         self.device = resolve_device(device)
+        verify_fp16_exactness(self.device)
         self.kp = keyprep.parse_ek(ps, ek, validate=validate)
         self.ek = bytes(ek)
         dev = self.device

@@ -55,9 +55,11 @@ not improve throughput and caused throttling.
 
 | Backend | Recorded result | Qualification |
 |---|---|---|
-| Intel XPU | 1232 passed in the cold-cache record | Full suite |
-| NVIDIA CUDA | 1222 passed, 10 skipped | Nine optional full-SLH-DSA liboqs checks and one compile-cache check |
-| Hygon HCU | **1210 passed, 0 failed, 7 skipped** | Another 15 BLAKE3-related device cases were excluded; seven skips are optional full-SLH-DSA liboqs checks |
+| Intel XPU | 1232 passed in the cold-cache record | Full suite at `e82515f` |
+| NVIDIA CUDA | 1222 passed, 10 skipped | Nine optional full-SLH-DSA liboqs checks and one compile-cache check (at `e82515f`) |
+| Hygon HCU | **1210 passed, 0 failed, 7 skipped** | Another 15 BLAKE3-related device cases were excluded; seven skips are optional full-SLH-DSA liboqs checks (at `e82515f`) |
+
+> **Count note:** The table above records the frozen `e82515f` three-vendor evaluation snapshot (1232 collected tests). Subsequent additions to `main` (SM3, Ascon, Ed25519/X25519, MAYO, UOV, int64-offset, and Decapsulator norm-guard tests) expanded the suite to the current count reported in `README.md` and `docs/support.md`.
 
 The Hygon result includes ML-KEM, ML-DSA, SLH-DSA, LMS/HSS, Falcon, AES, ChaCha20, Poly1305,
 Poseidon2, NTT, fused GEMM, and exact int8 GEMM. Independent checks include NIST ACVP vectors,

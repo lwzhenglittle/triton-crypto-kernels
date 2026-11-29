@@ -12,12 +12,15 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 import triton
 import triton.language as tl
 
 Q = 3329
 INV_Q = 1.0 / Q
+_VERIFIED_FP16_DEVICES: set[tuple[str, int | None]] = set()
 
 
 @triton.jit
@@ -327,3 +330,68 @@ def gemm_modq_int8(
     Ep[:, :1] = E
     out = _launch_i8(hi, lo, Xp, Ep, mode)
     return out[:, :1].contiguous()
+
+
+def verify_fp16_exactness(device: torch.device, *, force: bool = False) -> None:
+    """One-time per-device extreme-value probe for FP16-input -> FP32-accumulate exactness.
+
+    Verifies that ``tl.dot(fp16, fp16, acc=fp32)`` produces bit-exact integer sums up to
+    ``|sum| = 1024 * 1664 * 3 = 5,111,808 < 2^24`` (covering ML-KEM-512/768/1024 worst-case
+    same-sign products plus ±1 LSB perturbations). Cached per device; set
+    ``MLKEM_SKIP_FP16_PROBE=1`` to skip (e.g. cold-compile microbenchmarks).
+    """
+    dev = torch.device(device)
+    if dev.type == "cpu":
+        return
+    if not force and os.environ.get("MLKEM_SKIP_FP16_PROBE") in ("1", "true", "True"):
+        return
+    key = (dev.type, dev.index)
+    if not force and key in _VERIFIED_FP16_DEVICES:
+        return
+
+    m, k, n = 32, 1024, 16
+    w_i64 = torch.zeros((m, k), dtype=torch.int64)
+    x_i64 = torch.zeros((k, n), dtype=torch.int64)
+    e_i64 = torch.zeros((m, n), dtype=torch.int64)
+
+    # Rows 0..7: worst-case same-sign extremes (±3 * ±1664 across K=1024, ±1 LSB check)
+    for r, (wv, xv, delta) in enumerate(
+        (
+            (3, 1664, 0),
+            (-3, 1664, 0),
+            (3, -1664, 0),
+            (-3, -1664, 0),
+            (3, 1664, -1),
+            (-3, 1664, 1),
+            (2, 1664, 0),
+            (-2, -1664, 1),
+        )
+    ):
+        w_i64[r, :] = wv
+        x_i64[:, r] = xv
+        if delta:
+            x_i64[k - 1, r] = xv + delta
+    # Remaining rows/cols: alternating signs and near-boundary values
+    w_i64[8:, :] = ((torch.arange(m - 8)[:, None] + torch.arange(k)[None, :]) % 7) - 3
+    x_i64[:, 8:] = ((torch.arange(k)[:, None] * 131 + torch.arange(n - 8)[None, :] * 17) % Q) - 1664
+    e_i64[:, :] = (torch.arange(m)[:, None] * 97 + torch.arange(n)[None, :] * 53) % Q
+
+    got = (
+        gemm_modq(
+            w_i64.to(torch.float16).to(dev),
+            x_i64.to(torch.float16).to(dev),
+            e_i64.to(torch.int16).to(dev),
+            mode="dec",
+        )
+        .cpu()
+        .to(torch.int64)
+    )
+    want = torch.remainder(e_i64 - (w_i64 @ x_i64), Q)
+    if not torch.equal(got, want):
+        n_bad = int((got != want).sum().item())
+        raise RuntimeError(
+            f"FP16->FP32 accumulation exactness self-check failed on {dev} "
+            f"({n_bad}/{m * n} mismatched entries); this device/backend cannot run the "
+            f"exact FP16 ML-KEM GEMM path safely"
+        )
+    _VERIFIED_FP16_DEVICES.add(key)
